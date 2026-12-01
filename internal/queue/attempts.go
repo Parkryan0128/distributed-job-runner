@@ -105,55 +105,6 @@ func (s *Store) Finish(ctx context.Context, j Job, result json.RawMessage, failu
 	return tx.Commit(ctx)
 }
 
-func (s *Store) Recover(ctx context.Context) (int, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `SELECT id::text,attempt,max_attempts FROM jobs WHERE status='running' AND lease_until<=clock_timestamp()
-	 ORDER BY lease_until FOR UPDATE SKIP LOCKED LIMIT 100`)
-	if err != nil {
-		return 0, err
-	}
-	type expired struct {
-		id           string
-		attempt, max int
-	}
-	jobs := make([]expired, 0)
-	for rows.Next() {
-		var j expired
-		if err := rows.Scan(&j.id, &j.attempt, &j.max); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		jobs = append(jobs, j)
-	}
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	for _, j := range jobs {
-		status := "queued"
-		if j.attempt >= j.max {
-			status = "dead"
-		}
-		_, err = tx.Exec(ctx, `UPDATE jobs SET status=$2,worker_id=NULL,lease_until=NULL,error='worker lease expired',
-		 available_at=CASE WHEN $2='queued' THEN clock_timestamp()+make_interval(secs=>$3) ELSE available_at END,
-		 updated_at=clock_timestamp() WHERE id=$1`, j.id, status, RetryDelay(j.attempt).Seconds())
-		if err != nil {
-			return 0, err
-		}
-		_, err = tx.Exec(ctx, `UPDATE attempts SET status='expired',error='worker lease expired',finished_at=clock_timestamp() WHERE job_id=$1 AND number=$2`, j.id, j.attempt)
-		if err != nil {
-			return 0, err
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, err
-	}
-	return len(jobs), nil
-}
-
 func (s *Store) Cancel(ctx context.Context, id string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
